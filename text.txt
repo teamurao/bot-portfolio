@@ -1,0 +1,240 @@
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import re
+from scipy.optimize import curve_fit
+import warnings
+
+warnings.filterwarnings('ignore')
+
+def clean_floor(value):
+    text = str(value).lower().strip()
+
+    replacements = {
+        "подземный": "-1",
+        "подвал": "-1",
+        "цоколь": "0",
+        "антресоль": "0",
+        "минус один": "-1",
+        "минус первый": "-1",
+        "минус два": "-2",
+        "минус второй": "-2",
+        "минус три": "-3",
+        "минус третий": "-3",
+        "минус четыре": "-4",
+        "минус четвертый": "-4",
+    }
+    for word, repl in replacements.items():
+        text = text.replace(word, repl)
+
+    numbers = re.findall(r"-?\d+", text)
+
+    clean_nums = []
+    for n in numbers:
+        num = int(n)
+        if -10 <= num <= 200:
+            clean_nums.append(num)
+
+    if not clean_nums:
+        return '-'
+
+    return clean_nums if len(clean_nums) > 1 else [clean_nums[0]]
+
+
+def categorize_room(row, column):
+    if row['room_category'] != 'Нераспознанное':
+        return row[column]
+    description = row[column].lower().replace('c', 'с').replace('m', 'м')
+    if row['room_area_amt'] < 12:
+        return 'Кладовая'
+    elif 'кладов' in description or 'инвентар' in description:
+        return 'Кладовая'
+    elif ('нежилое помещение на 1 этаже' in description or
+          'коммер' in description or
+         'магаз' in description or
+         'рестор' in description or
+         'шиномонтаж' in description or
+         'торг' in description or
+         'маркет' in description or
+         'аптеч' in description or
+         'кофей' in description or
+          'ПОН' in row['room_number'] or
+          'НПКИ' in row['room_number'] or
+          'БКТ' in row['room_number'] or
+         ('офис' in description and '1' in row['floor_number_clean'])
+         or ('нежил' in description and '1' in row['floor_number_clean'])):
+        return 'Коммерция'
+    elif ('офис' in description and '1' not in row['floor_number_clean']):
+        return 'Офис'
+    elif ('машино' in description or
+          'авто' in description or
+          'парков' in description or
+          'маишно' in description or
+          'м/место' in description or
+         'мащин' in description or
+         'машин' in description or
+         'стояноч' in description or
+         'маши-место' in description or
+         description == 'маш' or
+         'машино-место' in description or
+         'маши-номесто' in description or
+         'паковочн' in description or
+         description == 'маши но-место' or
+         'машно-место' in description or
+          'маашин' in description or
+          'паркинг' in description or
+         'гараж' in description):
+        return 'Машиноместо'
+    elif ('апарт' in description or
+         'аппарт' in description or
+          'гостини' in description):
+        return 'Апартаменты'
+    elif 'нежил' in description:
+        return 'Нежилое помещение'
+    elif ('квартир' in description or
+        'студия' in description or
+        'кварптира' in description or
+        'кватира' in description or
+        'кувартира' in description or
+        'квртир' in description or
+       'кваритра' in description or
+       'кваритир' in description or
+       'комнатн' in description or
+       'кавртира' in description or
+       'картира' in description or
+       'к5вартира' in description or
+       'кварира' in description or
+       'кавартира' in description or
+       'евро' in description or
+       '2ккв' in description or
+          description == 'кв') and (all(x not in row['floor_number_clean'] for x in ['-1', '0', '-2'])):
+        return 'Квартира'
+    else:
+        return 'Нераспознанное'
+
+
+def categorize_room_secondary_rules(row):
+    floor_nums = row['floor_number_clean']
+    area = row['room_area_amt']
+    category = row['room_category']
+
+    if isinstance(floor_nums, list) and floor_nums:
+        main_floor = str(floor_nums[0])
+    else:
+        main_floor = str(floor_nums)
+
+    if category == 'Нежилое помещение' and main_floor == '1':
+        return 'Коммерция'
+
+    if category == 'Нераспознанное' and main_floor == '1' and area > 20:
+        return 'Коммерция'
+
+    if (category in ['Нераспознанное', 'Нежилое помещение'] and
+        (main_floor in ['-1', '-2', '-3', '-4', 'цокол', 'подвал', '-', '–']) and
+        12 < area < 30):
+        return 'Машиноместо'
+
+    if category == 'Нераспознанное' and main_floor == '1':
+        return 'Коммерция'
+
+    return category
+
+
+def map_room_type(category):
+    if category in ['Квартира', 'Апартаменты', 'Таунхаус']:
+        return 'жилые'
+    elif category in ['Нераспознанное', 'Нежилое помещение']:
+        return '-'
+    elif category in ['Коммерция', 'Офис']:
+        return 'коммерция'
+    elif category == 'Машиноместо':
+        return 'машиноместо'
+    elif category == 'Кладовая':
+        return 'кладовые'
+
+
+def remove_outliers(df, cols=('price_sqm', 'room_area_amt'), q1=0.3, q3=0.85):
+    filtered_df = df.copy()
+    for col in cols:
+        Q1 = filtered_df[col].quantile(q1)
+        Q3 = filtered_df[col].quantile(q3)
+        lower_bound, upper_bound = Q1, Q3
+        filtered_df = filtered_df[(filtered_df[col] >= lower_bound) & (filtered_df[col] <= upper_bound)]
+    return filtered_df
+
+
+# третий вариант
+
+def plot_coefs(df, region, period, type_room):
+    region_df = df[(df["region_name"] == region) &
+                   (df['price_sqm'] > 0) &
+                   (df['room_area_amt'] > 0) &
+                   (df["month_date_sign"].isin(period))]
+ 
+    region_df["floor_number_clean"] = region_df["floor_number"].apply(clean_floor)
+    region_df['room_category'] = region_df.apply(lambda row: categorize_room(row, 'room_name'), axis=1)
+    mask = region_df['room_category'] == 'Нераспознанное'
+    region_df.loc[mask, 'room_category'] = region_df[mask].apply(
+        lambda row: categorize_room(row, 'ods_description'), axis=1
+    )
+    region_df['room_category'] = region_df.apply(categorize_room_secondary_rules, axis=1)
+    region_df['room_type'] = region_df['room_category'].apply(map_room_type)
+ 
+    # фильтрация по типу
+    region_df = region_df[region_df['room_category'] == type_room]
+ 
+    # фильтрация аномалий
+    for col in ['price_sqm', 'room_area_amt']:
+        Q1 = region_df[col].quantile(0.3)
+        Q3 = region_df[col].quantile(0.85)
+        region_df = region_df[(region_df[col] >= Q1) & (region_df[col] <= Q3)]
+ 
+    if len(region_df) < 2:  # слишком мало данных
+        return {"a": None, "n": None, "mae": None, "mse": None, "ok": False, "status": "Недостаточно данных"}
+ 
+    # биннинг
+    region_df['bin'] = pd.cut(region_df['price_sqm'], 12)
+    bin_data = region_df.groupby('bin')['room_area_amt'].sum()
+    bin_data = bin_data[bin_data != 0]
+ 
+    if len(bin_data)  < 2:  # мало точек для аппроксимации
+        return {"a": None, "n": None, "mae": None, "mse": None, "ok": False, "status": "Недостаточно данных"}
+ 
+    bin_heights = list(bin_data.to_frame().reset_index()['room_area_amt'])
+    bin_centers = [interval.mid for interval in bin_data.index]
+ 
+    y_data = bin_heights[bin_heights.index(max(bin_heights[:-1])):]
+    x_data = np.array(bin_centers[bin_heights.index(max(bin_heights[:-1])):])
+ 
+    if len(x_data) < 3:
+        return {"a": None, "n": None, "mae": None, "mse": None, "ok": False, "status": "Недостаточно данных"}
+ 
+    def f(x, a, b):
+        return a/(x**b)
+ 
+    log_x, log_y = np.log(x_data), np.log(y_data)
+    coeffs = np.polyfit(log_x, log_y, 1)
+    a_initial = np.exp(coeffs[1])
+    b_initial = -coeffs[0]
+ 
+    try:
+        params, _ = curve_fit(
+            f, x_data, y_data,
+            p0=[a_initial/np.max(y_data), b_initial],
+            maxfev=50000
+        )
+    except Exception:
+        return {"a": None, "n": None, "mae": None, "mse": None, "ok": False, "status": "Ошибка аппроксимации"}
+ 
+    a, n = params
+ 
+    y_pred = [f(i, a, n) for i in x_data]
+    mae = np.mean(np.abs(np.array(y_data) - np.array(y_pred)))
+    mse = np.mean((np.array(y_data) - np.array(y_pred)) ** 2)
+ 
+    average_y = np.mean(y_data)
+    th_mae = 0.3 * average_y
+    ok = mae >= th_mae
+ 
+    return {"a": a, "n": n, "mae": mae, "mse": mse, "ok": ok, "status": "OK"}
+ 
